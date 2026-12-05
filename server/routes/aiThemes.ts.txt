@@ -1,0 +1,207 @@
+import { Router } from 'express';
+import { GoogleGenAI, Type } from '@google/genai';
+import fs from 'fs';
+import path from 'path';
+import yaml from 'js-yaml';
+import { MediaType } from '@server/constants/media';
+import { MediaRequest } from '@server/entity/MediaRequest';
+import { User } from '@server/entity/User';
+import { getRepository } from '@server/datasource';
+import logger from '@server/logger';
+
+const aiThemesRoutes = Router();
+
+interface GeneratedMovie {
+  title: string;
+  year: number;
+  imdb_id: string;
+  tmdb_id: number;
+}
+
+interface KometaCollectionFile {
+  collections?: Record<
+    string,
+    {
+      imdb_id: string[];
+      Sync_mode: string;
+      Sort_title: string;
+      file_poster: string;
+    }
+  >;
+}
+
+// GET /api/v1/ai-themes - List existing collections from the Kometa YAML file
+aiThemesRoutes.get('/', (_req, res) => {
+  const yamlPath =
+    process.env.KOMETA_YAML_PATH || '/kometa_config/collections/themes.yml';
+
+  try {
+    if (!fs.existsSync(yamlPath)) {
+      return res.status(200).json({ yamlPath, collections: [] });
+    }
+
+    const raw = fs.readFileSync(yamlPath, 'utf8');
+    const parsed = (yaml.load(raw) as KometaCollectionFile) || {};
+    const collections = parsed.collections
+      ? Object.keys(parsed.collections)
+      : [];
+
+    return res.status(200).json({ yamlPath, collections });
+  } catch (e) {
+    logger.error('Failed to read Kometa YAML file', {
+      label: 'AI Themes',
+      errorMessage: e.message,
+    });
+    return res.status(500).json({ message: 'Failed to read Kometa YAML file.' });
+  }
+});
+
+// POST /api/v1/ai-themes/generate - Query Gemini, queue in Radarr via Seerr, and append to Kometa YAML
+aiThemesRoutes.post('/generate', async (req, res) => {
+  const {
+    theme,
+    count = 10,
+    sortPrefix = '!060_',
+    addToRadarr = true,
+    is4k = false,
+  } = req.body;
+
+  if (!theme || typeof theme !== 'string' || !theme.trim()) {
+    return res.status(400).json({ message: 'A valid theme is required.' });
+  }
+
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    return res
+      .status(500)
+      .json({ message: 'GEMINI_API_KEY is not configured in environment.' });
+  }
+
+  const cleanTheme = theme.trim();
+  const movieCount = Math.min(Math.max(Number(count) || 10, 1), 50);
+  const yamlPath =
+    process.env.KOMETA_YAML_PATH || '/kometa_config/collections/themes.yml';
+
+  try {
+    // 1. Query Gemini with Structured Outputs
+    const ai = new GoogleGenAI({ apiKey });
+    const prompt = `Provide a curated list of ${movieCount} well-known movies that strongly fit the theme: '${cleanTheme}'. Include each movie's exact title, release year, IMDb ID (starting with 'tt'), and numeric TMDb movie ID.`;
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-2.5-flash',
+      contents: prompt,
+      config: {
+        temperature: 0.2,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            movies: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  year: { type: Type.INTEGER },
+                  imdb_id: { type: Type.STRING },
+                  tmdb_id: { type: Type.INTEGER },
+                },
+                required: ['title', 'year', 'imdb_id', 'tmdb_id'],
+              },
+            },
+          },
+          required: ['movies'],
+        },
+      },
+    });
+
+    const parsedJson = JSON.parse(response.text || '{"movies":[]}');
+    const movies: GeneratedMovie[] = parsedJson.movies || [];
+
+    if (movies.length === 0) {
+      return res
+        .status(404)
+        .json({ message: 'Gemini returned no movies for that theme.' });
+    }
+
+    // 2. Append to Kometa YAML file
+    fs.mkdirSync(path.dirname(path.resolve(yamlPath)), { recursive: true });
+    let yamlData: KometaCollectionFile = {};
+    if (fs.existsSync(yamlPath)) {
+      const existingRaw = fs.readFileSync(yamlPath, 'utf8');
+      yamlData = (yaml.load(existingRaw) as KometaCollectionFile) || {};
+    }
+
+    if (!yamlData.collections) {
+      yamlData.collections = {};
+    }
+
+    const entry = {
+      imdb_id: movies.map((m) => m.imdb_id),
+      Sync_mode: 'sync',
+      Sort_title: `${sortPrefix}${cleanTheme}`,
+      file_poster: `config/images/genre/${cleanTheme}.png`,
+    };
+
+    yamlData.collections[cleanTheme] = entry;
+
+    fs.writeFileSync(
+      yamlPath,
+      yaml.dump(yamlData, { lineWidth: -1, noRefs: true }),
+      'utf8'
+    );
+
+    const yamlPreview = yaml.dump(
+      { [cleanTheme]: entry },
+      { lineWidth: -1, noRefs: true }
+    );
+
+    // 3. Submit requests internally through Seerr -> Radarr
+    const radarrResults: { title: string; status: string }[] = [];
+
+    if (addToRadarr && req.user) {
+      const userRepository = getRepository(User);
+      const requestingUser = await userRepository.findOne({
+        where: { id: req.user.id },
+      });
+
+      if (requestingUser) {
+        for (const movie of movies) {
+          try {
+            await MediaRequest.request(
+              {
+                mediaId: movie.tmdb_id,
+                mediaType: MediaType.MOVIE,
+                is4k: Boolean(is4k),
+              },
+              requestingUser
+            );
+            radarrResults.push({
+              title: `${movie.title} (${movie.year})`,
+              status: 'Sent to Radarr',
+            });
+          } catch (err) {
+            radarrResults.push({
+              title: `${movie.title} (${movie.year})`,
+              status: err.message || 'Already requested / unavailable',
+            });
+          }
+        }
+      }
+    }
+
+    return res.status(200).json({
+      theme: cleanTheme,
+      yamlPreview,
+      radarrResults,
+    });
+  } catch (e) {
+    logger.error('AI Theme generation failed', {
+      label: 'AI Themes',
+      errorMessage: e.message,
+    });
+    return res.status(500).json({ message: e.message || 'Internal Server Error' });
+  }
+});
+
+export default aiThemesRoutes;
